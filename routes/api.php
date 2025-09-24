@@ -83,6 +83,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::middleware('role:recepcao,supervisor,diretoria')->group(function () {
         Route::post('/cotacoes/{cotacao}/atribuir', [CotacaoController::class, 'atribuir']);
         Route::get('/vendedores', [UserController::class, 'vendedores']); 
+        Route::delete('/cotacoes/{cotacao}', [CotacaoController::class, 'destroy']);
     });
 
     // Vendedor dono OU gestão

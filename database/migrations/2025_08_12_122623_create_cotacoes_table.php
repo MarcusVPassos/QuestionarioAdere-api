@@ -19,7 +19,7 @@ return new class extends Migration
             $table->string('nome_razao');
             $table->string('cpf', 14)->nullable();
             $table->string('cnpj', 18)->nullable();
-            $table->string('telefone', 20);
+            $table->string('telefone', 20)->nullable();
             $table->string('email');
 
             // Origem e mensagem
@@ -36,7 +36,7 @@ return new class extends Migration
             $table->enum('tipo_venda', ['diario', 'mensal', 'assinatura'])->nullable();
 
             // Gerenciais
-            $table->enum('status', ['novo','em_atendimento','negociacao','recusado','convertido'])->default('novo');
+            $table->enum('status', ['novo','em_atendimento','negociacao','recusado','convertido','aprovada'])->default('novo');
             $table->string('status_detalhe')->nullable();
             $table->text('motivo_recusa')->nullable();
             $table->foreignId('vendedor_id')->nullable()->constrained('users')->nullOnDelete();

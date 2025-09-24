@@ -19,61 +19,61 @@ use Illuminate\Support\Facades\Storage;
 class QuestionarioController extends Controller
 {
 
-public function index(Request $request)
-{
-    $user = $request->user();
-    $query = Questionario::with(['documentos', 'user'])->orderByDesc('created_at');
+    public function index(Request $request)
+    {
+        $user = $request->user();
+        $query = Questionario::with(['documentos', 'user'])->orderByDesc('created_at');
 
-    if ($user->role === 'user') {
-        // Usuário comum só vê os próprios com status específico
-        if ($request->input('status') === 'correcao') {
-            $query->where('user_id', $user->id)
-                ->where('status', 'correcao');
+        if ($user->role === 'user') {
+            // Usuário comum só vê os próprios com status específico
+            if ($request->input('status') === 'correcao') {
+                $query->where('user_id', $user->id)
+                    ->where('status', 'correcao');
+            } else {
+                $query->where('user_id', $user->id)
+                    ->whereIn('status', ['aprovado', 'negado']);
+            }
         } else {
-            $query->where('user_id', $user->id)
-                ->whereIn('status', ['aprovado', 'negado']);
-        }
-    } else {
-        // Supervisor e diretoria veem tudo, sem filtro por user_id
-        if ($request->filled('status')) {
-            $query->where('status', $request->status);
-        } else {
-            $query->where('status', '!=', 'correcao'); // exceto se status não for definido
+            // Supervisor e diretoria veem tudo, sem filtro por user_id
+            if ($request->filled('status')) {
+                $query->where('status', $request->status);
+            } else {
+                $query->where('status', '!=', 'correcao'); // exceto se status não for definido
+            }
+
+            // 🔍 Filtro por user_id (apenas para supervisores e diretoria)
+            if ($request->filled('so_user')) {
+                $query->whereHas('user', function ($q) use ($request) {
+                    $q->where('name', 'like', '%' . $request->so_user . '%');
+                });
+            }
         }
 
-        // 🔍 Filtro por user_id (apenas para supervisores e diretoria)
-        if ($request->filled('so_user')) {
-            $query->whereHas('user', function ($q) use ($request) {
-                $q->where('name', 'like', '%' . $request->so_user . '%');
+        if ($request->filled('tipo')) {
+            $query->where('tipo', $request->tipo);
+        }
+
+        if ($request->filled('ano')) {
+            $query->whereYear('created_at', $request->ano);
+        }
+
+        if ($request->filled('mes')) {
+            $query->whereMonth('created_at', $request->mes);
+        }
+
+        if ($request->filled('nome')) {
+            $query->where(function ($q) use ($request) {
+                $q->where('dados->nome', 'like', '%' . $request->nome . '%')
+                    ->orWhere('dados->razao', 'like', '%' . $request->nome . '%');
             });
         }
-    }
 
-    if ($request->filled('tipo')) {
-        $query->where('tipo', $request->tipo);
-    }
+        if ($request->filled('protocolo')) {
+            $query->where('id', $request->protocolo);
+        }
 
-    if ($request->filled('ano')) {
-        $query->whereYear('created_at', $request->ano);
+        return $query->paginate(10);
     }
-
-    if ($request->filled('mes')) {
-        $query->whereMonth('created_at', $request->mes);
-    }
-
-    if ($request->filled('nome')) {
-        $query->where(function ($q) use ($request) {
-            $q->where('dados->nome', 'like', '%' . $request->nome . '%')
-              ->orWhere('dados->razao', 'like', '%' . $request->nome . '%');
-        });
-    }
-
-    if ($request->filled('protocolo')) {
-        $query->where('id', $request->protocolo);
-    }
-
-    return $query->paginate(10);
-}
 
 
     public function store(StoreQuestionarioRequest $request)
@@ -282,11 +282,30 @@ public function index(Request $request)
 
     public function anosEMesesDisponiveis()
     {
-        return Questionario::selectRaw('YEAR(created_at) as ano, MONTH(created_at) as mes')
-            ->distinct()
-            ->orderByDesc('ano')
-            ->orderByDesc('mes')
-            ->get();
+        $now = now();
+
+        // 1) Pegamos meses/anos de cada fonte e já mapeamos para array (evita stdClass misto)
+        $qMeses = Questionario::selectRaw('YEAR(created_at) as ano, MONTH(created_at) as mes')
+            ->get()
+            ->map(fn($r) => ['ano' => (int) $r->ano, 'mes' => (int) $r->mes]);
+
+        $cMeses = Cotacao::selectRaw('YEAR(created_at) as ano, MONTH(created_at) as mes')
+            ->get()
+            ->map(fn($r) => ['ano' => (int) $r->ano, 'mes' => (int) $r->mes]);
+
+        // 2) Unimos as duas coleções e garantimos o mês/ano atual presente
+        /** @var \Illuminate\Support\Collection<int, array{ano:int,mes:int}> $meses */
+        $meses = $qMeses
+            ->concat($cMeses)
+            ->push(['ano' => (int) $now->year, 'mes' => (int) $now->month]) // força incluir o mês atual
+            // 3) Removemos duplicados pelo par ano-mes
+            ->unique(fn(array $x) => $x['ano'] . '-' . $x['mes'])
+            // 4) Ordenamos do mais recente para o mais antigo
+            ->sortByDesc('ano')
+            ->sortByDesc('mes')
+            ->values();
+
+        return response()->json($meses);
     }
 
     public function buscarCotacoes(Request $request)
@@ -294,13 +313,13 @@ public function index(Request $request)
         $busca = $request->input('busca', '');
 
         return \App\Models\Cotacao::query()
-            ->select('id','nome_razao','status','status_detalhe')
+            ->select('id', 'nome_razao', 'status', 'status_detalhe')
             ->where('status', '!=', 'convertido')
-            ->whereDoesntHave('questionario') 
+            ->whereDoesntHave('questionario')
             ->when($busca !== '', function ($q) use ($busca) {
-                $q->where(function($w) use ($busca){
-                    $w->where('nome_razao','like',"%{$busca}%")
-                    ->orWhere('id', $busca);
+                $q->where(function ($w) use ($busca) {
+                    $w->where('nome_razao', 'like', "%{$busca}%")
+                        ->orWhere('id', $busca);
                 });
             })
             ->limit(10)
@@ -342,5 +361,4 @@ public function index(Request $request)
 
         return response()->json($q->load('cotacao'));
     }
-
 }
