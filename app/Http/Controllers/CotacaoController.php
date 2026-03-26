@@ -11,24 +11,26 @@ use App\Models\Cotacao;
 use App\Models\Questionario;
 use App\Services\RotacaoVendedoresService;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 
 class CotacaoController extends Controller
 {
-    public function index(Request $request)
+    /** Monta a query com TODOS os mesmos filtros do index() */
+    protected function buildFilteredQuery(Request $request): Builder
     {
         $u = $request->user();
 
         $q = Cotacao::query()
             ->with(['vendedor:id,name', 'recepcionista:id,name', 'questionario:id,cotacao_id,status']);
 
-        // 🔒 Vendedor só vê as suas (exceto modo recepção)
+        // 🔒 Vendedor só vê as suas (exceto recepção)
         if ($u->role === 'user' && !$request->boolean('somente_recepcao')) {
             $q->where('vendedor_id', $u->id);
         }
 
-        // 🎯 Modo recepção
+        // 🎯 Recepção
         if ($request->boolean('somente_recepcao')) {
             $q->whereNull('vendedor_id')->where('status', 'novo');
         } else {
@@ -50,10 +52,15 @@ class CotacaoController extends Controller
             });
         }
 
-        // 📅 Filtros por mês/dia
+        // 🧩 NOVO: subfiltro (status_detalhe)
+        if ($request->filled('status_detalhe')) {
+            $q->where('status_detalhe', $request->string('status_detalhe'));
+        }
+
+        // 📅 Período
         $ano = (int) $request->query('ano', 0);
         $mes = (int) $request->query('mes', 0);
-        $dia = (string) $request->query('dia', ''); // YYYY-MM-DD
+        $dia = (string) $request->query('dia', '');
 
         if ($dia !== '') {
             $q->whereDate('created_at', $dia);
@@ -67,13 +74,18 @@ class CotacaoController extends Controller
             $q->whereBetween('created_at', [$inicio, $fim]);
         }
 
-        // ✅ ORDEM determinística para cursor (à prova de nulos/empates)
+        return $q;
+    }
+
+    public function index(Request $request)
+    {
+        $q = $this->buildFilteredQuery($request);
+
+        // ✅ ORDEM determinística para cursor
         $q->orderByDesc('id');
 
-        // ♾️ Cursor pagination (10 por vez)
         $perPage = (int) $request->query('per_page', 10);
 
-        // (opcional) fallback para cursor inválido, evita 500
         $base = clone $q;
         try {
             $results = $q->cursorPaginate($perPage)->withQueryString();
@@ -82,7 +94,6 @@ class CotacaoController extends Controller
                 'cursor' => $request->query('cursor'),
                 'msg' => $e->getMessage(),
             ]);
-            // volta pra primeira página com os mesmos filtros
             $results = $base->cursorPaginate($perPage, ['*'], 'cursor', null)->withQueryString();
         }
 
@@ -90,6 +101,89 @@ class CotacaoController extends Controller
             'data'        => $results->items(),
             'next_cursor' => $results->nextCursor()?->encode(),
             'has_more'    => $results->hasMorePages(),
+        ]);
+    }
+
+
+    protected function mapaSubstatus(): array
+    {
+        return [
+            'aprovada'       => ['Aprovada'],
+            'em_atendimento' => ['Aguardando contato', 'Em contato'],
+            'negociacao'     => ['Análise de valores', 'Pendente de documentação', 'Previsão de fechar no próximo mês'],
+            'recusado'       => ['Número Errado', 'Restrição no nome', 'Cliente sem resposta', 'Cliente mora em outro estado', 'Falta de documentação', 'Motorista de Aplicativo', 'Outro'],
+            // 'convertido'     => [], // sem detalhe
+            // 'novo'           => [], // sem detalhe
+        ];
+    }
+
+    /** 👉 Contagem por status e por substatus (respeita todos os filtros) */
+    public function contagem(Request $request)
+    {
+        $q = $this->buildFilteredQuery($request);
+
+        // 1) total por status
+        $totaisPorStatus = (clone $q)
+            ->selectRaw('status, COUNT(*) as total')
+            ->groupBy('status')
+            ->pluck('total', 'status')
+            ->all();
+
+        // 2) totais por (status, status_detalhe)
+        $linhasDetalhe = (clone $q)
+            ->selectRaw('status, COALESCE(status_detalhe, "_sem") as detalhe, COUNT(*) as total')
+            ->groupBy('status', 'detalhe')
+            ->get();
+
+        $mapa = $this->mapaSubstatus();
+        $statusOrdem = ['novo', 'em_atendimento', 'negociacao', 'recusado', 'aprovada', 'convertido'];
+
+        // estrutura base com zeros
+        $saida = [];
+        foreach ($statusOrdem as $s) {
+            $saida[$s] = [
+                'total'    => (int) ($totaisPorStatus[$s] ?? 0),
+                'detalhes' => [],
+            ];
+
+            // preenche as chaves conhecidas do substatus com 0
+            if (!empty($mapa[$s])) {
+                foreach ($mapa[$s] as $det) {
+                    $saida[$s]['detalhes'][$det] = 0;
+                }
+            } else {
+                // statuses sem substatus previstos → usar chave "_sem"
+                $saida[$s]['detalhes']['_sem'] = 0;
+            }
+        }
+
+        // injeta os totais reais
+        foreach ($linhasDetalhe as $row) {
+            $s   = (string) $row->status;
+            $det = (string) $row->detalhe;  // pode ser "_sem"
+            $qt  = (int) $row->total;
+
+            if (!array_key_exists($s, $saida)) {
+                // status fora da ordem conhecida (proteção)
+                $saida[$s] = ['total' => (int) ($totaisPorStatus[$s] ?? 0), 'detalhes' => []];
+            }
+
+            if (!empty($mapa[$s])) {
+                // só considera detalhes previstos; nulos/inesperados não entram
+                if (in_array($det, $mapa[$s], true)) {
+                    $saida[$s]['detalhes'][$det] = $qt;
+                }
+            } else {
+                // status sem substatus previstos → acumula tudo em "_sem"
+                $saida[$s]['detalhes']['_sem'] = $qt;
+            }
+        }
+
+        $totalGeral = array_sum(array_map(fn($v) => $v['total'], $saida));
+
+        return response()->json([
+            'counts'      => $saida,
+            'total_geral' => $totalGeral,
         ]);
     }
 
@@ -141,7 +235,7 @@ class CotacaoController extends Controller
             'aprovada'      => ['Aprovada'], // sem detalhe
             'em_atendimento' => ['Aguardando contato', 'Em contato'],
             'negociacao'     => ['Análise de valores', 'Pendente de documentação', 'Previsão de fechar no próximo mês'],
-            'recusado'       => ['Restrição no nome', 'Cliente sem resposta', 'Cliente mora em outro estado', 'Falta de documentação', 'Motorista de Aplicativo', 'Outro'],
+            'recusado'       => ['Número Errado', 'Restrição no nome', 'Cliente sem resposta', 'Cliente mora em outro estado', 'Falta de documentação', 'Motorista de Aplicativo', 'Outro'],
             'convertido'     => [], // sem detalhe
         ];
 
@@ -215,7 +309,7 @@ class CotacaoController extends Controller
     public function buscar(Request $request)
     {
         $q = trim((string) $request->query('q', ''));
-        return \App\Models\Cotacao::query()
+        return Cotacao::query()
             ->select('id', 'nome_razao', 'status', 'status_detalhe')
             ->where('status', '!=', 'convertido')
             ->whereDoesntHave('questionario')
